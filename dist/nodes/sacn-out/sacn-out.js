@@ -14,7 +14,7 @@ class NodeHandler {
     this.config = config;
     const network = (0, network_1.resolveNetworkOptions)(config);
     this.options = {
-      universe: config.universe,
+      universe: typeof config.universe === "string" ? parseInt(config.universe, 10) : config.universe,
       reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
       minRefreshRate: config.speed !== undefined ? config.speed : 0,
       port: network.port,

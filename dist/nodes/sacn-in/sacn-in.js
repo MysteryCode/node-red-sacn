@@ -17,13 +17,19 @@ class NodeHandler {
   constructor(node, config) {
     this.node = node;
     this.config = config;
-    this.currentUniverse = config.universe;
+    const universe = this.parseUniverse(config.universe);
+    if (universe === undefined) {
+      throw new Error(
+        `[node-red-sacn] The configured universe "${config.universe}" is invalid or not between 1 and 63999.`,
+      );
+    }
+    this.currentUniverse = universe;
     this.scale = config.values ?? "percent";
     this.trigger = config.trigger ?? (config.mode === "passthrough" ? "always" : "changes");
     this.interval = config.interval !== undefined && config.interval > 0 ? config.interval : 1000;
     const network = (0, network_1.resolveNetworkOptions)(config);
     const options = {
-      universes: [config.universe],
+      universes: [universe],
       reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
       port: network.port,
     };

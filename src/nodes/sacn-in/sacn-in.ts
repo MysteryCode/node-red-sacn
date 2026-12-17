@@ -51,7 +51,16 @@ class NodeHandler {
   constructor(node: Node<Config>, config: Config) {
     this.node = node;
     this.config = config;
-    this.currentUniverse = config.universe;
+
+    // the editor stores the universe as a string; the sacn receiver compares
+    // incoming packets strictly against numbers, so normalize it here
+    const universe = this.parseUniverse(config.universe);
+    if (universe === undefined) {
+      throw new Error(
+        `[node-red-sacn] The configured universe "${config.universe}" is invalid or not between 1 and 63999.`,
+      );
+    }
+    this.currentUniverse = universe;
     this.scale = config.values ?? "percent";
 
     // resolve the output trigger; keep legacy behaviour for nodes without the field
@@ -61,7 +70,7 @@ class NodeHandler {
     // parse options for receiver instance
     const network = resolveNetworkOptions(config);
     const options: Receiver.Props | MergingReceiver.Props = {
-      universes: [config.universe],
+      universes: [universe],
       reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
       port: network.port,
     };

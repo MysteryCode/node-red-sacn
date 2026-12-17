@@ -45,7 +45,8 @@ class NodeHandler {
 
     const network = resolveNetworkOptions(config);
     this.options = {
-      universe: config.universe,
+      // the editor stores the universe as a string; the sacn sender expects a number
+      universe: typeof config.universe === "string" ? parseInt(config.universe, 10) : config.universe,
       reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
       minRefreshRate: config.speed !== undefined ? config.speed : 0,
       port: network.port,
