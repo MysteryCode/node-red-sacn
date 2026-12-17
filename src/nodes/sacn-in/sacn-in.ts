@@ -1,8 +1,9 @@
 import { Node, NodeAPI, NodeDef } from "node-red";
 import { NodeMessage } from "@node-red/registry";
-import { Packet, Receiver, unstable_MergingReceiver as MergingReceiver } from "sacn";
+import { Packet, Receiver } from "sacn";
 import { DMXValues, fromPercent, nulledUniverse, ValueScale } from "../../lib/dmx";
 import { resolveNetworkOptions } from "../../lib/network";
+import { UniverseMerger } from "../../lib/merge";
 import { registerInterfaceEndpoint } from "../../lib/interfaces";
 
 interface Config extends NodeDef {
@@ -38,6 +39,8 @@ class NodeHandler {
 
   protected sACN: Receiver;
 
+  protected merger: UniverseMerger | undefined;
+
   protected currentUniverse: number;
 
   protected trigger: "changes" | "always" | "interval";
@@ -69,7 +72,7 @@ class NodeHandler {
 
     // parse options for receiver instance
     const network = resolveNetworkOptions(config);
-    const options: Receiver.Props | MergingReceiver.Props = {
+    const options: Receiver.Props = {
       universes: [universe],
       reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
       port: network.port,
@@ -78,19 +81,19 @@ class NodeHandler {
       options.iface = network.iface;
     }
 
-    // init sacn receiver
+    // merge sources ourselves; the MergingReceiver of the sacn library turns every
+    // universe from 10 upwards into NaN (parseInt(universe.toString(36), 10))
     switch (config.mode) {
       case "passthrough":
-        this.sACN = new Receiver(options);
         break;
       case "htp":
       case "ltp":
-        (options as MergingReceiver.Props).mode = config.mode.toUpperCase() as "HTP" | "LTP";
-        this.sACN = new MergingReceiver(options);
+        this.merger = new UniverseMerger(config.mode);
         break;
       default:
         throw new Error("[node-red-sacn] None or invalid mode selected.");
     }
+    this.sACN = new Receiver(options);
 
     // a socket error (bind failure, multicast membership, …) is emitted as an
     // "error" event; without a listener Node.js would treat it as an uncaught
@@ -114,42 +117,9 @@ class NodeHandler {
     });
 
     // handle sacn packets according to the configured output trigger
-    if (config.mode === "passthrough") {
-      this.sACN.on("packet", (packet: Packet) => {
-        const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
-
-        if (this.trigger === "always" || changed) {
-          this.sendData({
-            universe: packet.universe,
-            payload,
-            sequence: packet.sequence,
-            source: packet.sourceAddress,
-            priority: packet.priority,
-          });
-        }
-      });
-    } else {
-      // htp / ltp — merged output
-      (this.sACN as MergingReceiver).on("changed", (data) => {
-        const { payload } = this.applyFrame(data.payload, data.universe);
-
-        // in "always" mode the packet listener below emits on every packet instead
-        if (this.trigger !== "always") {
-          this.sendData({
-            universe: data.universe,
-            payload,
-          });
-        }
-      });
-
-      if (this.trigger === "always") {
-        // MergingReceiver merges on its own "packet" listener (registered first),
-        // so by the time this runs the full state is already up to date
-        this.sACN.on("packet", () => {
-          this.emitFull(this.currentUniverse);
-        });
-      }
-    }
+    this.sACN.on("packet", (packet: Packet) => {
+      this.handlePacket(packet);
+    });
 
     // allow switching the observed universe at runtime via msg.universe
     this.node.on("input", (msg) => {
@@ -158,6 +128,36 @@ class NodeHandler {
 
     this.setStatus();
     this.resetKeepalive();
+  }
+
+  protected handlePacket(packet: Packet): void {
+    if (this.merger === undefined) {
+      const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
+
+      if (this.trigger === "always" || changed) {
+        this.sendData({
+          universe: packet.universe,
+          payload,
+          sequence: packet.sequence,
+          source: packet.sourceAddress,
+          priority: packet.priority,
+        });
+      }
+
+      return;
+    }
+
+    // htp / ltp — merged output
+    const { payload, changed } = this.applyFrame(this.merger.push(packet), packet.universe);
+
+    if (this.trigger === "always") {
+      this.emitFull(packet.universe);
+    } else if (changed) {
+      this.sendData({
+        universe: packet.universe,
+        payload,
+      });
+    }
   }
 
   protected setStatus(): void {
@@ -198,6 +198,7 @@ class NodeHandler {
 
     // drop the cached state of the previously observed universe
     this.data?.delete(this.currentUniverse);
+    this.merger?.clear();
 
     this.currentUniverse = universe;
     this.setStatus();

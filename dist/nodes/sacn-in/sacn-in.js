@@ -3,12 +3,14 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const sacn_1 = require("sacn");
 const dmx_1 = require("../../lib/dmx");
 const network_1 = require("../../lib/network");
+const merge_1 = require("../../lib/merge");
 const interfaces_1 = require("../../lib/interfaces");
 class NodeHandler {
   node;
   config;
   data = new Map();
   sACN;
+  merger;
   currentUniverse;
   trigger;
   interval;
@@ -38,16 +40,15 @@ class NodeHandler {
     }
     switch (config.mode) {
       case "passthrough":
-        this.sACN = new sacn_1.Receiver(options);
         break;
       case "htp":
       case "ltp":
-        options.mode = config.mode.toUpperCase();
-        this.sACN = new sacn_1.unstable_MergingReceiver(options);
+        this.merger = new merge_1.UniverseMerger(config.mode);
         break;
       default:
         throw new Error("[node-red-sacn] None or invalid mode selected.");
     }
+    this.sACN = new sacn_1.Receiver(options);
     this.sACN.on("error", (err) => {
       this.node.error(err);
       this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
@@ -59,40 +60,38 @@ class NodeHandler {
       }
       this.data = new Map();
     });
-    if (config.mode === "passthrough") {
-      this.sACN.on("packet", (packet) => {
-        const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
-        if (this.trigger === "always" || changed) {
-          this.sendData({
-            universe: packet.universe,
-            payload,
-            sequence: packet.sequence,
-            source: packet.sourceAddress,
-            priority: packet.priority,
-          });
-        }
-      });
-    } else {
-      this.sACN.on("changed", (data) => {
-        const { payload } = this.applyFrame(data.payload, data.universe);
-        if (this.trigger !== "always") {
-          this.sendData({
-            universe: data.universe,
-            payload,
-          });
-        }
-      });
-      if (this.trigger === "always") {
-        this.sACN.on("packet", () => {
-          this.emitFull(this.currentUniverse);
-        });
-      }
-    }
+    this.sACN.on("packet", (packet) => {
+      this.handlePacket(packet);
+    });
     this.node.on("input", (msg) => {
       this.handleUniverseChange(msg);
     });
     this.setStatus();
     this.resetKeepalive();
+  }
+  handlePacket(packet) {
+    if (this.merger === undefined) {
+      const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
+      if (this.trigger === "always" || changed) {
+        this.sendData({
+          universe: packet.universe,
+          payload,
+          sequence: packet.sequence,
+          source: packet.sourceAddress,
+          priority: packet.priority,
+        });
+      }
+      return;
+    }
+    const { payload, changed } = this.applyFrame(this.merger.push(packet), packet.universe);
+    if (this.trigger === "always") {
+      this.emitFull(packet.universe);
+    } else if (changed) {
+      this.sendData({
+        universe: packet.universe,
+        payload,
+      });
+    }
   }
   setStatus() {
     this.node.status({
@@ -122,6 +121,7 @@ class NodeHandler {
     this.sACN.removeUniverse(this.currentUniverse);
     this.sACN.addUniverse(universe);
     this.data?.delete(this.currentUniverse);
+    this.merger?.clear();
     this.currentUniverse = universe;
     this.setStatus();
     if (this.config.clearOnUniverseChange) {
