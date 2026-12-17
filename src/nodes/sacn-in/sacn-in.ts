@@ -1,9 +1,10 @@
 import { Node, NodeAPI, NodeDef } from "node-red";
 import { NodeMessage } from "@node-red/registry";
-import { Packet, Receiver } from "sacn";
+import { Packet } from "sacn";
 import { DMXValues, fromPercent, nulledUniverse, ValueScale } from "../../lib/dmx";
 import { resolveNetworkOptions } from "../../lib/network";
 import { UniverseMerger } from "../../lib/merge";
+import { subscribe, Subscription } from "../../lib/receiver-pool";
 import { registerInterfaceEndpoint } from "../../lib/interfaces";
 
 interface Config extends NodeDef {
@@ -37,7 +38,7 @@ class NodeHandler {
 
   protected data: Map<number, DMXValues> | undefined = new Map();
 
-  protected sACN: Receiver;
+  protected subscription: Subscription;
 
   protected merger: UniverseMerger | undefined;
 
@@ -72,15 +73,6 @@ class NodeHandler {
 
     // parse options for receiver instance
     const network = resolveNetworkOptions(config);
-    const options: Receiver.Props = {
-      universes: [universe],
-      reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
-      port: network.port,
-    };
-    if (network.iface !== undefined) {
-      options.iface = network.iface;
-    }
-
     // merge sources ourselves; the MergingReceiver of the sacn library turns every
     // universe from 10 upwards into NaN (parseInt(universe.toString(36), 10))
     switch (config.mode) {
@@ -93,32 +85,34 @@ class NodeHandler {
       default:
         throw new Error("[node-red-sacn] None or invalid mode selected.");
     }
-    this.sACN = new Receiver(options);
-
-    // a socket error (bind failure, multicast membership, …) is emitted as an
-    // "error" event; without a listener Node.js would treat it as an uncaught
-    // exception and could take the whole runtime down. Log it and surface it on
-    // the node instead, and keep running so the rest of the flow is unaffected.
-    this.sACN.on("error", (err: Error) => {
-      this.node.error(err);
-      this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
-    });
+    // all nodes on the same interface and port share one socket; a socket error
+    // (bind failure, multicast membership, …) is reported to every node using it.
+    // Log it and surface it on the node instead, and keep running so the rest of
+    // the flow is unaffected.
+    this.subscription = subscribe(
+      {
+        port: network.port,
+        iface: network.iface,
+        reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
+      },
+      universe,
+      (packet) => this.handlePacket(packet),
+      (err) => {
+        this.node.error(err);
+        this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
+      },
+    );
 
     // run cleanup when node is closed
     this.node.on("close", () => {
-      // close all connections; terminate the receiver
-      this.sACN.close();
+      // leave the shared receiver; the socket closes with its last node
+      this.subscription.close();
 
       if (this.keepaliveTimer) {
         clearTimeout(this.keepaliveTimer);
       }
 
       this.data = new Map();
-    });
-
-    // handle sacn packets according to the configured output trigger
-    this.sACN.on("packet", (packet: Packet) => {
-      this.handlePacket(packet);
     });
 
     // allow switching the observed universe at runtime via msg.universe
@@ -193,8 +187,7 @@ class NodeHandler {
       return;
     }
 
-    this.sACN.removeUniverse(this.currentUniverse);
-    this.sACN.addUniverse(universe);
+    this.subscription.setUniverse(universe);
 
     // drop the cached state of the previously observed universe
     this.data?.delete(this.currentUniverse);

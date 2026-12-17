@@ -1,15 +1,15 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const sacn_1 = require("sacn");
 const dmx_1 = require("../../lib/dmx");
 const network_1 = require("../../lib/network");
 const merge_1 = require("../../lib/merge");
+const receiver_pool_1 = require("../../lib/receiver-pool");
 const interfaces_1 = require("../../lib/interfaces");
 class NodeHandler {
   node;
   config;
   data = new Map();
-  sACN;
+  subscription;
   merger;
   currentUniverse;
   trigger;
@@ -30,14 +30,6 @@ class NodeHandler {
     this.trigger = config.trigger ?? (config.mode === "passthrough" ? "always" : "changes");
     this.interval = config.interval !== undefined && config.interval > 0 ? config.interval : 1000;
     const network = (0, network_1.resolveNetworkOptions)(config);
-    const options = {
-      universes: [universe],
-      reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
-      port: network.port,
-    };
-    if (network.iface !== undefined) {
-      options.iface = network.iface;
-    }
     switch (config.mode) {
       case "passthrough":
         break;
@@ -48,20 +40,25 @@ class NodeHandler {
       default:
         throw new Error("[node-red-sacn] None or invalid mode selected.");
     }
-    this.sACN = new sacn_1.Receiver(options);
-    this.sACN.on("error", (err) => {
-      this.node.error(err);
-      this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
-    });
+    this.subscription = (0, receiver_pool_1.subscribe)(
+      {
+        port: network.port,
+        iface: network.iface,
+        reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
+      },
+      universe,
+      (packet) => this.handlePacket(packet),
+      (err) => {
+        this.node.error(err);
+        this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
+      },
+    );
     this.node.on("close", () => {
-      this.sACN.close();
+      this.subscription.close();
       if (this.keepaliveTimer) {
         clearTimeout(this.keepaliveTimer);
       }
       this.data = new Map();
-    });
-    this.sACN.on("packet", (packet) => {
-      this.handlePacket(packet);
     });
     this.node.on("input", (msg) => {
       this.handleUniverseChange(msg);
@@ -118,8 +115,7 @@ class NodeHandler {
     if (universe === this.currentUniverse) {
       return;
     }
-    this.sACN.removeUniverse(this.currentUniverse);
-    this.sACN.addUniverse(universe);
+    this.subscription.setUniverse(universe);
     this.data?.delete(this.currentUniverse);
     this.merger?.clear();
     this.currentUniverse = universe;
