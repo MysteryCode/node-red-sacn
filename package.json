@@ -26,7 +26,8 @@
     "prettier:fix": "prettier --ignore-path .eslintignore --write '**/*.{js,ts,md}'",
     "lint:fix": "eslint --fix",
     "build": "tsc && node build.js",
-    "prepack": "npm run prettier:fix && npm run lint:fix && npm run build"
+    "prepack": "npm run prettier:fix && npm run lint:fix && npm run build",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "node-red",

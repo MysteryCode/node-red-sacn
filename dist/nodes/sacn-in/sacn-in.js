@@ -1,14 +1,16 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const sacn_1 = require("sacn");
 const dmx_1 = require("../../lib/dmx");
 const network_1 = require("../../lib/network");
+const merge_1 = require("../../lib/merge");
+const receiver_pool_1 = require("../../lib/receiver-pool");
 const interfaces_1 = require("../../lib/interfaces");
 class NodeHandler {
   node;
   config;
   data = new Map();
-  sACN;
+  subscription;
+  merger;
   currentUniverse;
   trigger;
   interval;
@@ -17,76 +19,76 @@ class NodeHandler {
   constructor(node, config) {
     this.node = node;
     this.config = config;
-    this.currentUniverse = config.universe;
+    const universe = this.parseUniverse(config.universe);
+    if (universe === undefined) {
+      throw new Error(
+        `[node-red-sacn] The configured universe "${config.universe}" is invalid or not between 1 and 63999.`,
+      );
+    }
+    this.currentUniverse = universe;
     this.scale = config.values ?? "percent";
     this.trigger = config.trigger ?? (config.mode === "passthrough" ? "always" : "changes");
     this.interval = config.interval !== undefined && config.interval > 0 ? config.interval : 1000;
     const network = (0, network_1.resolveNetworkOptions)(config);
-    const options = {
-      universes: [config.universe],
-      reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
-      port: network.port,
-    };
-    if (network.iface !== undefined) {
-      options.iface = network.iface;
-    }
     switch (config.mode) {
       case "passthrough":
-        this.sACN = new sacn_1.Receiver(options);
         break;
       case "htp":
       case "ltp":
-        options.mode = config.mode.toUpperCase();
-        this.sACN = new sacn_1.unstable_MergingReceiver(options);
+        this.merger = new merge_1.UniverseMerger(config.mode);
         break;
       default:
         throw new Error("[node-red-sacn] None or invalid mode selected.");
     }
-    this.sACN.on("error", (err) => {
-      this.node.error(err);
-      this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
-    });
+    this.subscription = (0, receiver_pool_1.subscribe)(
+      {
+        port: network.port,
+        iface: network.iface,
+        reuseAddr: config.reuseAddress !== undefined ? config.reuseAddress : true,
+      },
+      universe,
+      (packet) => this.handlePacket(packet),
+      (err) => {
+        this.node.error(err);
+        this.node.status({ fill: "red", shape: "dot", text: err.message || "receiver error" });
+      },
+    );
     this.node.on("close", () => {
-      this.sACN.close();
+      this.subscription.close();
       if (this.keepaliveTimer) {
         clearTimeout(this.keepaliveTimer);
       }
       this.data = new Map();
     });
-    if (config.mode === "passthrough") {
-      this.sACN.on("packet", (packet) => {
-        const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
-        if (this.trigger === "always" || changed) {
-          this.sendData({
-            universe: packet.universe,
-            payload,
-            sequence: packet.sequence,
-            source: packet.sourceAddress,
-            priority: packet.priority,
-          });
-        }
-      });
-    } else {
-      this.sACN.on("changed", (data) => {
-        const { payload } = this.applyFrame(data.payload, data.universe);
-        if (this.trigger !== "always") {
-          this.sendData({
-            universe: data.universe,
-            payload,
-          });
-        }
-      });
-      if (this.trigger === "always") {
-        this.sACN.on("packet", () => {
-          this.emitFull(this.currentUniverse);
-        });
-      }
-    }
     this.node.on("input", (msg) => {
       this.handleUniverseChange(msg);
     });
     this.setStatus();
     this.resetKeepalive();
+  }
+  handlePacket(packet) {
+    if (this.merger === undefined) {
+      const { payload, changed } = this.applyFrame(packet.payload, packet.universe);
+      if (this.trigger === "always" || changed) {
+        this.sendData({
+          universe: packet.universe,
+          payload,
+          sequence: packet.sequence,
+          source: packet.sourceAddress,
+          priority: packet.priority,
+        });
+      }
+      return;
+    }
+    const { payload, changed } = this.applyFrame(this.merger.push(packet), packet.universe);
+    if (this.trigger === "always") {
+      this.emitFull(packet.universe);
+    } else if (changed) {
+      this.sendData({
+        universe: packet.universe,
+        payload,
+      });
+    }
   }
   setStatus() {
     this.node.status({
@@ -113,9 +115,9 @@ class NodeHandler {
     if (universe === this.currentUniverse) {
       return;
     }
-    this.sACN.removeUniverse(this.currentUniverse);
-    this.sACN.addUniverse(universe);
+    this.subscription.setUniverse(universe);
     this.data?.delete(this.currentUniverse);
+    this.merger?.clear();
     this.currentUniverse = universe;
     this.setStatus();
     if (this.config.clearOnUniverseChange) {
